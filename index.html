@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>FBX Viewer — Calm Lighting + Glass</title>
+  <style>
+    *{margin:0;padding:0;box-sizing:border-box}
+    body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,Inter,sans-serif;background:#e6e6e8;overflow:hidden;height:100vh}
+    #container{position:relative;width:100%;height:100vh}
+    #canvas-container{width:100%;height:100%;position:relative;background:#d9d9dc}
+    #loading{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:rgba(255,255,255,.92);padding:20px 30px;border-radius:8px;text-align:center;box-shadow:0 4px 12px rgba(0,0,0,.15);z-index:1000}
+    #loading.hidden{display:none}
+    .loading-spinner{width:40px;height:40px;border:4px solid #f3f3f3;border-top:4px solid #007bff;border-radius:50%;animation:spin 1s linear infinite;margin:0 auto 10px}
+    @keyframes spin{0%{transform:rotate(0)}100%{transform:rotate(360deg)}}
+    #sidebar{position:absolute;top:10px;right:10px;z-index:100}
+    .toggle-sidebar{position:fixed;top:10px;right:10px;background:rgba(0,0,0,.7);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.3);font-size:14px;cursor:pointer;padding:6px 8px;border-radius:6px;color:#fff;z-index:101}
+    .mesh-item{background:rgba(0,0,0,.7);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.3);border-radius:6px;padding:8px 10px;margin-bottom:6px;max-width:240px}
+    .mesh-name{font-weight:600;color:#fff;margin-bottom:6px;font-size:11px;opacity:.9;line-height:1.2}
+    .mesh-controls-row{display:flex;gap:12px}
+    .control-group{display:flex;align-items:center;gap:8px}
+    .control-group input[type="checkbox"]{width:14px;height:14px;cursor:pointer;accent-color:#007aff}
+    .control-group label{font-size:10px;color:#fff;cursor:pointer;font-weight:600;white-space:nowrap}
+    .error-message{color:#ff453a;background:rgba(255,69,58,.1);border:1px solid rgba(255,69,58,.2);padding:16px;border-radius:12px;margin:12px 0;font-size:14px;font-weight:600}
+    .info-text{color:rgba(51,51,51,.6);font-size:13px;line-height:1.5;margin-top:12px}
+  </style>
+</head>
+<body>
+  <div id="container">
+    <div id="canvas-container">
+      <div id="loading">
+        <div class="loading-spinner"></div>
+        <div>Loading model...</div>
+      </div>
+    </div>
+
+    <button class="toggle-sidebar" onclick="toggleSidebar()">≡</button>
+    <div id="sidebar">
+      <div class="mesh-controls">
+        <div id="meshList"><div class="info-text">Loading Roomplan.fbx...</div></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.158.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.158.0/examples/jsm/"
+      }
+    }
+  </script>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { FBXLoader } from "three/addons/loaders/FBXLoader.js";
+    import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+    import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+    import { SSAOPass } from "three/addons/postprocessing/SSAOPass.js";
+    import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+
+    class FBXViewer {
+      constructor() {
+        this.scene = null;
+        this.camera = null;
+        this.renderer = null;
+        this.controls = null;
+
+        this.loadedModel = null;
+        this.meshes = [];
+        this.originalMaterials = new Map();
+
+        this.clayMaterial = null;
+        this.composer = null;
+        this.ssaoPass = null;
+        this.pmrem = null;
+        this.originalFrustumSize = 1;
+
+        this.init();
+        this.loadDefaultModel();
+      }
+
+      init() {
+        const container = document.getElementById("canvas-container");
+
+        // Scene
+        this.scene = new THREE.Scene();
+        this.scene.background = new THREE.Color(0xd9d9dc);
+
+        // Renderer (non-physical for saner intensities)
+        this.renderer = new THREE.WebGLRenderer({ antialias: true });
+        this.renderer.setSize(container.clientWidth, container.clientHeight);
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        this.renderer.shadowMap.enabled = true;
+        this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+        this.renderer.physicallyCorrectLights = false; // key change
+        this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        this.renderer.toneMappingExposure = 1.1;
+        container.appendChild(this.renderer.domElement);
+
+        // Subtle IBL (keeps glass/specular alive, but we'll cap intensity on materials)
+        this.pmrem = new THREE.PMREMGenerator(this.renderer);
+        const envTex = this.pmrem.fromScene(new RoomEnvironment(this.renderer), 0.5).texture;
+        this.scene.environment = envTex;
+
+        // Camera
+        this.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 5000);
+
+        // Lighting — calm, architectural
+        this.setupLighting();
+
+        // Lit neutral material for “white mode”
+this.clayMaterial = new THREE.MeshStandardMaterial({
+  color: 0xcfcfcf,     // a touch darker
+  metalness: 0.0,
+  roughness: 0.95,     // softer highlights
+  envMapIntensity: 0   // ignore IBL so it doesn't brighten
+});
+
+
+        // Controls
+        this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+        this.controls.enableDamping = true;
+        this.controls.dampingFactor = 0.05;
+
+        // Post-processing (SSAO available but OFF)
+        this.setupPostProcessing({ enableSSAO: false });
+
+        window.addEventListener("resize", () => this.onWindowResize());
+        this.animate();
+      }
+
+      setupLighting() {
+        // Soft base light
+        const ambient = new THREE.AmbientLight(0xffffff, 0.35);
+        this.scene.add(ambient);
+
+        // Key + fill (non-physical intensities ~0–2)
+        const key = new THREE.DirectionalLight(0xffffff, 1.2);
+        key.position.set(8, 12, 6);
+        key.castShadow = true;
+        key.shadow.mapSize.set(2048, 2048);
+        key.shadow.camera.near = 0.5;
+        key.shadow.camera.far = 200;
+        key.shadow.normalBias = 0.02;
+        this.scene.add(key);
+
+        const fill = new THREE.DirectionalLight(0xffffff, 0.6);
+        fill.position.set(-6, 6, -8);
+        this.scene.add(fill);
+      }
+
+      setupPostProcessing({ enableSSAO }) {
+        this.composer = new EffectComposer(this.renderer);
+        this.composer.addPass(new RenderPass(this.scene, this.camera));
+
+        this.ssaoPass = new SSAOPass(
+          this.scene,
+          this.camera,
+          this.renderer.domElement.width,
+          this.renderer.domElement.height
+        );
+        this.ssaoPass.kernelRadius = 4;
+        this.ssaoPass.minDistance = 0.02;
+        this.ssaoPass.maxDistance = 0.12;
+        this.ssaoPass.enabled = !!enableSSAO; // keep off
+        this.composer.addPass(this.ssaoPass);
+      }
+
+      loadDefaultModel() {
+        this.showLoading();
+        const loader = new FBXLoader();
+        loader.load(
+          "Roomplan.fbx",
+          (object) => this.onModelLoaded(object),
+          () => {},
+          (err) => {
+            console.error("Error loading Roomplan.fbx", err);
+            this.showError('Error loading "Roomplan.fbx". Place it next to this HTML file.');
+          }
+        );
+      }
+
+      onModelLoaded(object) {
+        this.loadedModel = object;
+        this.scene.add(object);
+
+        this.meshes = [];
+        this.originalMaterials.clear();
+
+        object.traverse((child) => {
+          if (!child.isMesh) return;
+
+          // Keep original
+          this.originalMaterials.set(child, child.material);
+
+          child.castShadow = true;
+          child.receiveShadow = true;
+
+          // Calm AO
+          if (child.material && child.material.aoMapIntensity !== undefined) {
+            child.material.aoMapIntensity = Math.min(0.25, child.material.aoMapIntensity || 1);
+          }
+
+          // No self-glow
+          if (child.material && child.material.emissive) {
+            child.material.emissive.setHex(0x000000);
+            child.material.emissiveIntensity = 0.0;
+          }
+
+          // Cap environment brightness on non-glass
+          if (child.material && "envMapIntensity" in child.material) {
+            child.material.envMapIntensity = 0.35;
+          }
+
+          // Convert obvious glass/plastic to physical transmission material
+          if (child.material) {
+            const name = (child.material.name || "").toLowerCase();
+            const looksTransparent = !!child.material.transparent && (child.material.opacity ?? 1) < 0.4;
+            const isFlagged = name.includes("glass") || name.includes("plastic") || name.includes("acrylic");
+
+            if (looksTransparent || isFlagged) {
+              child.material = this.makeGlassMaterial(child.material);
+            }
+          }
+
+          this.meshes.push({
+            mesh: child,
+            name: child.name || `Mesh ${this.meshes.length + 1}`,
+            visible: true,
+            useClay: false
+          });
+        });
+
+        this.configureCamera(object);
+        this.createMeshControls();
+        this.hideLoading();
+      }
+
+      makeGlassMaterial(src) {
+        const color = (src && src.color) ? src.color.clone() : new THREE.Color(0xffffff);
+        const glass = new THREE.MeshPhysicalMaterial({
+          color,
+          metalness: 0.0,
+          roughness: 0.06,
+          transmission: 0.92,
+          thickness: 0.2,
+          ior: 1.45,
+          attenuationColor: new THREE.Color(0xffffff),
+          attenuationDistance: 3.0,
+          transparent: true,
+          opacity: 1.0,
+          envMapIntensity: 1.0
+        });
+        glass.depthWrite = false;
+        glass.side = THREE.DoubleSide;
+        return glass;
+      }
+
+      configureCamera(object) {
+        const box = new THREE.Box3().setFromObject(object);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+
+        const maxDim = Math.max(size.x, size.y, size.z);
+        const frustumSize = maxDim * 1.25;
+        this.originalFrustumSize = frustumSize;
+
+        const container = document.getElementById("canvas-container");
+        const aspect = container.clientWidth / container.clientHeight;
+
+        if (aspect >= 1) {
+          this.camera.left = (-frustumSize * aspect) / 2;
+          this.camera.right = (frustumSize * aspect) / 2;
+          this.camera.top = frustumSize / 2;
+          this.camera.bottom = -frustumSize / 2;
+        } else {
+          this.camera.left = -frustumSize / 2;
+          this.camera.right = frustumSize / 2;
+          this.camera.top = frustumSize / (2 * aspect);
+          this.camera.bottom = -frustumSize / (2 * aspect);
+        }
+
+        this.camera.near = 0.1;
+        this.camera.far = Math.max(1000, maxDim * 10);
+        this.camera.updateProjectionMatrix();
+
+        // Pleasant iso
+        this.camera.position.set(center.x - size.x, center.y + size.y, center.z - size.z);
+        this.camera.lookAt(center);
+
+        this.controls.target.copy(center);
+        this.controls.update();
+      }
+
+      createMeshControls() {
+        const meshList = document.getElementById("meshList");
+        meshList.innerHTML = "";
+
+        if (this.meshes.length === 0) {
+          meshList.innerHTML = '<div class="info-text">No meshes found in the loaded model</div>';
+          return;
+        }
+
+        this.meshes.forEach((m, i) => {
+          const el = document.createElement("div");
+          el.className = "mesh-item";
+          el.innerHTML = `
+            <div class="mesh-name">${m.name}</div>
+            <div class="mesh-controls-row">
+              <div class="control-group">
+                <input type="checkbox" id="vis-${i}" ${m.visible ? "checked" : ""}>
+                <label for="vis-${i}">Visible</label>
+              </div>
+              <div class="control-group">
+                <input type="checkbox" id="mat-${i}" ${m.useClay ? "checked" : ""}>
+                <label for="mat-${i}">White Material</label>
+              </div>
+            </div>
+          `;
+
+          el.querySelector(`#vis-${i}`).addEventListener("change", (e) => {
+            m.visible = e.target.checked;
+            m.mesh.visible = m.visible;
+          });
+
+          el.querySelector(`#mat-${i}`).addEventListener("change", (e) => {
+            m.useClay = e.target.checked;
+            m.mesh.material = m.useClay
+              ? this.clayMaterial
+              : this.originalMaterials.get(m.mesh) || m.mesh.material;
+          });
+
+          meshList.appendChild(el);
+        });
+      }
+
+      onWindowResize() {
+        const container = document.getElementById("canvas-container");
+        const w = container.clientWidth;
+        const h = container.clientHeight;
+
+        const aspect = w / h;
+        const frustum = this.originalFrustumSize || 1;
+
+        if (aspect >= 1) {
+          this.camera.left = (-frustum * aspect) / 2;
+          this.camera.right = (frustum * aspect) / 2;
+          this.camera.top = frustum / 2;
+          this.camera.bottom = -frustum / 2;
+        } else {
+          this.camera.left = -frustum / 2;
+          this.camera.right = frustum / 2;
+          this.camera.top = frustum / (2 * aspect);
+          this.camera.bottom = -frustum / (2 * aspect);
+        }
+        this.camera.updateProjectionMatrix();
+
+        this.renderer.setSize(w, h);
+        this.composer?.setSize(w, h);
+        this.ssaoPass?.setSize(w, h);
+      }
+
+      animate() {
+        requestAnimationFrame(() => this.animate());
+        this.controls?.update();
+        this.composer ? this.composer.render() : this.renderer.render(this.scene, this.camera);
+      }
+
+      showLoading(){ document.getElementById("loading").classList.remove("hidden"); }
+      hideLoading(){ document.getElementById("loading").classList.add("hidden"); }
+      showError(msg){
+        const meshList = document.getElementById("meshList");
+        meshList.innerHTML = `<div class="error-message">${msg}</div>`;
+        this.hideLoading();
+      }
+    }
+
+    function toggleSidebar(){
+      const el = document.getElementById("sidebar");
+      el.style.display = el.style.display === "none" ? "block" : "none";
+    }
+    window.toggleSidebar = toggleSidebar;
+
+    new FBXViewer();
+  </script>
+</body>
+</html>

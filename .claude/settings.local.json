@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(open index.html)",
+      "Bash(python3:*)",
+      "Bash(open http://localhost:8080)",
+      "Read(/var/folders/h4/rtgwdsfd3491z_tz_9dl60d40000gn/T/TemporaryItems/NSIRD_screencaptureui_IDKVhN/**)",
+      "Read(//Users/jakob/Documents/Projekt/Språkmuseet/Site plan/web-viewer/sprakmuseet-kulturhuset/**)",
+      "Bash(open http://localhost:3000)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}
